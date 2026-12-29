@@ -1,0 +1,101 @@
+name: CI
+
+# Every push is checked. The demo page is published from main, and only when everything passes.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: crm
+          POSTGRES_PASSWORD: crm
+          POSTGRES_DB: crm
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U crm -d crm"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+      # Catches the customer sign-in emails so the API tests can follow the link.
+      mailpit:
+        image: axllent/mailpit:v1.35.1
+        ports: ["1025:1025", "8025:8025"]
+    env:
+      DATABASE_URL: postgresql://crm:crm@localhost:5432/crm
+      JWT_SECRET: ci-only-secret-not-for-production
+      SEED_DEMO_PASSWORD: ci-demo-password
+      API_URL: http://localhost:4000
+      CORS_ORIGIN: http://localhost:3000
+      SMTP_URL: smtp://localhost:1025
+      MAILPIT_URL: http://localhost:8025
+      # The API tests run the deadline check themselves, so its timer is off.
+      SLA_SWEEP_SECONDS: "0"
+      # The scripted stand-in for the AI model: the whole flow with no key and no cost.
+      AI_PROVIDER: scripted
+      WIDGET_DEMO: "true"
+      # The tests start more chats from one address than a real visitor may.
+      CHAT_STARTS_PER_10_MIN: "1000"
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Dependency licenses
+        run: npm run licenses
+      - run: npm run build
+      - run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Migrate and seed
+        run: |
+          npm run db:deploy -w @crm/api
+          npm run db:seed -w @crm/api
+      - name: Start the app
+        run: |
+          node apps/api/dist/main.js > api.log 2>&1 &
+          npm start -w @crm/console > console.log 2>&1 &
+          for url in localhost:4000/health localhost:3000/login; do
+            curl -sf --retry 30 --retry-delay 1 --retry-connrefused "$url" > /dev/null
+          done
+      - name: API tests
+        run: npm run smoke
+      - name: Browser tests
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:browser
+      - name: Logs on failure
+        if: failure()
+        run: cat api.log console.log || true
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        with:
+          path: apps/demo/dist
+
+  demo:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
