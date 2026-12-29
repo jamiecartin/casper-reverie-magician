@@ -1,0 +1,510 @@
+// Casper Reverie Magician data model.
+// Multi-tenant: every tenant-owned table carries organization_id (see docs/adr/0002-multi-tenancy.md).
+// Contact is the hub: cases, conversations and devices all point to it.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- Enums ----------
+
+enum Role {
+  AGENT
+  LEAD
+  ADMIN
+}
+
+enum AgentStatus {
+  ONLINE
+  AWAY
+  OFFLINE
+}
+
+enum AccountType {
+  BUSINESS
+  HOUSEHOLD
+}
+
+enum DeviceType {
+  PHONE
+  TABLET
+  LAPTOP
+  DESKTOP
+  ROUTER
+  SMART_HOME
+  OTHER
+}
+
+// Where a device record came from. Customers can enter details; the widget captures browser data.
+enum DeviceSource {
+  CUSTOMER
+  BROWSER
+  AGENT
+  INTEGRATION
+}
+
+enum Channel {
+  WEB_CHAT
+}
+
+enum ConversationStatus {
+  BOT     // AI agent is handling it
+  WAITING // waiting for a human agent
+  LIVE    // human agent connected
+  ENDED
+}
+
+enum SenderType {
+  CUSTOMER
+  AI
+  AGENT
+  SYSTEM
+}
+
+enum CaseStatus {
+  NEW
+  ASSIGNED
+  IN_PROGRESS
+  WAITING_ON_CUSTOMER
+  RESOLVED
+  CLOSED
+  REOPENED
+}
+
+enum Severity {
+  P1 // Critical: service down
+  P2 // High: major feature broken
+  P3 // Normal
+  P4 // Low: question or request
+}
+
+enum CaseSource {
+  CHAT
+  AI
+  MANUAL
+  PORTAL
+}
+
+enum ActivityType {
+  NOTE
+  STATUS_CHANGE
+  ASSIGNMENT
+  MESSAGE
+  AI_SUMMARY
+  SEVERITY_CHANGE
+  SLA_ALERT
+  AI_ACTION
+}
+
+enum NotificationType {
+  CASE_ASSIGNED
+  SLA_WARNING
+  SLA_BREACHED
+}
+
+enum RoutingAction {
+  QUEUE
+  SKILL
+  AGENT
+}
+
+// ---------- Tenancy ----------
+
+model Organization {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String
+  slug        String   @unique // used in widget embed codes and URLs
+  // AI agent answers chats first when enabled AND an LLM key is configured.
+  aiEnabled   Boolean  @default(true) @map("ai_enabled")
+  // Last case number issued; a trigger increments it (see the init migration).
+  caseCounter Int      @default(0) @map("case_counter")
+  // Sites allowed to embed the chat widget, e.g. "https://www.example.com". Empty = any site.
+  widgetOrigins String[] @default([]) @map("widget_origins")
+  // Routing score weights: skill level, spare capacity, and the senior-agent bonus for P1/P2.
+  routingWeights Json @default("{\"skill\":3,\"load\":2,\"p1Bonus\":3,\"p2Bonus\":2}") @map("routing_weights")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  accounts      Account[]
+  contacts      Contact[]
+  devices       Device[]
+  conversations Conversation[]
+  messages      Message[]
+  cases         Case[]
+  activities    CaseActivity[]
+  agents        Agent[]
+  skills        Skill[]
+  categories    Category[]
+  queues        Queue[]
+  routingRules  RoutingRule[]
+  slaPolicies   SlaPolicy[]
+  auditLogs     AuditLog[]
+  loginTokens   CustomerLoginToken[]
+  notifications Notification[]
+
+  @@map("organizations")
+}
+
+// ---------- Customers ----------
+
+model Account {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  type           AccountType  @default(BUSINESS)
+  tier           String? // e.g. "Standard", "Enterprise"
+  contacts       Contact[]
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  @@index([organizationId])
+  @@map("accounts")
+}
+
+model Contact {
+  id               String         @id @default(uuid()) @db.Uuid
+  organizationId   String         @map("organization_id") @db.Uuid
+  organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  firstName        String         @map("first_name")
+  lastName         String         @map("last_name")
+  // Primary email: required before chatting, and the customer's sign-in for the portal later.
+  email            String
+  emails           String[] // additional addresses
+  phones           String[]
+  addressLine1     String?        @map("address_line1")
+  addressLine2     String?        @map("address_line2")
+  city             String?
+  region           String?
+  postalCode       String?        @map("postal_code")
+  country          String?
+  preferredChannel String?        @map("preferred_channel")
+  timezone         String?
+  tags             String[]
+  customFields     Json           @default("{}") @map("custom_fields")
+  accountId        String?        @map("account_id") @db.Uuid
+  account          Account?       @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  devices          Device[]
+  conversations    Conversation[]
+  cases            Case[]
+  loginTokens      CustomerLoginToken[]
+  lastSignInAt     DateTime?      @map("last_sign_in_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+
+  @@unique([organizationId, email])
+  @@index([organizationId, lastName, firstName])
+  @@map("contacts")
+}
+
+model Device {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contactId      String       @map("contact_id") @db.Uuid
+  contact        Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  source         DeviceSource @default(CUSTOMER)
+  type           DeviceType   @default(OTHER)
+  make           String?
+  model          String?
+  osName         String?      @map("os_name")
+  osVersion      String?      @map("os_version")
+  browser        String? // e.g. "Chrome 142", captured by the widget with consent
+  serialNumber   String?      @map("serial_number")
+  imei           String?
+  appVersion     String?      @map("app_version")
+  firstSeen      DateTime     @default(now()) @map("first_seen")
+  lastSeen       DateTime     @default(now()) @map("last_seen")
+  cases          Case[]
+
+  @@index([organizationId, contactId])
+  @@index([organizationId, serialNumber])
+  @@map("devices")
+}
+
+// ---------- Conversations ----------
+
+model Conversation {
+  id             String             @id @default(uuid()) @db.Uuid
+  organizationId String             @map("organization_id") @db.Uuid
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  channel        Channel            @default(WEB_CHAT)
+  status         ConversationStatus @default(BOT)
+  contactId      String             @map("contact_id") @db.Uuid // email is required before chat starts
+  contact        Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  caseId         String?            @unique @map("case_id") @db.Uuid
+  case           Case?              @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  // true when the customer was signed in (email proven); false for a typed-in email.
+  verified       Boolean            @default(false)
+  userAgent      String?            @map("user_agent")
+  ipRegion       String?            @map("ip_region")
+  messages       Message[]
+  startedAt      DateTime           @default(now()) @map("started_at")
+  lastMessageAt  DateTime           @default(now()) @map("last_message_at")
+  endedAt        DateTime?          @map("ended_at")
+
+  @@index([organizationId, contactId])
+  @@index([organizationId, status, lastMessageAt])
+  @@map("conversations")
+}
+
+model Message {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversationId String       @map("conversation_id") @db.Uuid
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderType     SenderType   @map("sender_type")
+  agentId        String?      @map("agent_id") @db.Uuid
+  agent          Agent?       @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  body           String
+  attachments    Json         @default("[]")
+  createdAt      DateTime     @default(now()) @map("created_at")
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+// Single-use, short-lived sign-in link for customers. Only a SHA-256 hash of the token is stored.
+model CustomerLoginToken {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contactId      String       @map("contact_id") @db.Uuid
+  contact        Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  tokenHash      String       @unique @map("token_hash")
+  expiresAt      DateTime     @map("expires_at")
+  usedAt         DateTime?    @map("used_at")
+  requestIp      String?      @map("request_ip")
+  createdAt      DateTime     @default(now()) @map("created_at")
+
+  @@index([contactId])
+  @@map("customer_login_tokens")
+}
+
+// ---------- Cases ----------
+
+model Case {
+  id                 String         @id @default(uuid()) @db.Uuid
+  organizationId     String         @map("organization_id") @db.Uuid
+  organization       Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  // e.g. CS-2026-000142. Numbered per organization by a trigger; never set it from app code.
+  caseNumber         String         @default(dbgenerated("''::text")) @map("case_number")
+  subject            String
+  description        String?
+  status             CaseStatus     @default(NEW)
+  severity           Severity       @default(P3)
+  source             CaseSource     @default(MANUAL)
+  categoryId         String?        @map("category_id") @db.Uuid
+  category           Category?      @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  contactId          String         @map("contact_id") @db.Uuid
+  contact            Contact        @relation(fields: [contactId], references: [id], onDelete: Restrict)
+  deviceId           String?        @map("device_id") @db.Uuid
+  device             Device?        @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  ownerId            String?        @map("owner_id") @db.Uuid
+  owner              Agent?         @relation("CaseOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  queueId            String?        @map("queue_id") @db.Uuid
+  queue              Queue?         @relation(fields: [queueId], references: [id], onDelete: SetNull)
+  // When the wait for a person began: when the case was opened, or when the assistant handed the
+  // chat over. Null while the assistant is still handling it, so no first-response target runs.
+  responseClockFrom  DateTime?      @map("response_clock_from")
+  firstResponseDueAt DateTime?      @map("first_response_due_at")
+  dueAt              DateTime?      @map("due_at")
+  firstRespondedAt   DateTime?      @map("first_responded_at")
+  resolvedAt         DateTime?      @map("resolved_at")
+  // When the SLA sweeper raised each alert, so it raises each one once.
+  firstResponseWarnedAt   DateTime? @map("first_response_warned_at")
+  firstResponseBreachedAt DateTime? @map("first_response_breached_at")
+  resolutionWarnedAt      DateTime? @map("resolution_warned_at")
+  resolutionBreachedAt    DateTime? @map("resolution_breached_at")
+  customFields       Json           @default("{}") @map("custom_fields")
+  conversation       Conversation?
+  activities         CaseActivity[]
+  notifications      Notification[]
+  createdAt          DateTime       @default(now()) @map("created_at")
+  updatedAt          DateTime       @updatedAt @map("updated_at")
+
+  @@unique([organizationId, caseNumber])
+  @@index([organizationId, contactId])
+  @@index([organizationId, ownerId, status])
+  @@index([organizationId, queueId, status])
+  @@index([organizationId, status, ownerId])
+  @@map("cases")
+}
+
+model CaseActivity {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  caseId         String       @map("case_id") @db.Uuid
+  case           Case         @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  type           ActivityType
+  body           String?
+  data           Json         @default("{}") // e.g. { "from": "NEW", "to": "ASSIGNED" }
+  isInternal     Boolean      @default(true) @map("is_internal")
+  actorId        String?      @map("actor_id") @db.Uuid // null = system or AI
+  actor          Agent?       @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  createdAt      DateTime     @default(now()) @map("created_at")
+
+  @@index([caseId, createdAt])
+  @@map("case_activities")
+}
+
+// ---------- Workforce and routing ----------
+
+model Agent {
+  id                 String         @id @default(uuid()) @db.Uuid
+  organizationId     String         @map("organization_id") @db.Uuid
+  organization       Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name               String
+  // Globally unique: an agent belongs to exactly one organization, so sign-in needs only email.
+  email              String         @unique
+  passwordHash       String         @map("password_hash")
+  role               Role           @default(AGENT)
+  status             AgentStatus    @default(OFFLINE)
+  statusChangedAt    DateTime?      @map("status_changed_at")
+  maxConcurrentCases Int            @default(8) @map("max_concurrent_cases")
+  lastAssignedAt     DateTime?      @map("last_assigned_at")
+  skills             AgentSkill[]
+  ownedCases         Case[]         @relation("CaseOwner")
+  activities         CaseActivity[]
+  messages           Message[]
+  auditLogs          AuditLog[]
+  notifications      Notification[]
+  createdAt          DateTime       @default(now()) @map("created_at")
+  updatedAt          DateTime       @updatedAt @map("updated_at")
+
+  @@index([organizationId])
+  @@map("agents")
+}
+
+model Skill {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  agents         AgentSkill[]
+  categories     Category[]
+  queues         Queue[]
+
+  @@unique([organizationId, name])
+  @@map("skills")
+}
+
+// Belongs to an organization through its agent and skill.
+model AgentSkill {
+  agentId String @map("agent_id") @db.Uuid
+  agent   Agent  @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  skillId String @map("skill_id") @db.Uuid
+  skill   Skill  @relation(fields: [skillId], references: [id], onDelete: Cascade)
+  level   Int    @default(1) // 1 (new) to 5 (expert)
+
+  @@id([agentId, skillId])
+  @@map("agent_skills")
+}
+
+// Each case category maps to the one skill needed to handle it.
+model Category {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  skillId        String       @map("skill_id") @db.Uuid
+  skill          Skill        @relation(fields: [skillId], references: [id], onDelete: Restrict)
+  cases          Case[]
+
+  @@unique([organizationId, name])
+  @@map("categories")
+}
+
+model Queue {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  skillId        String?       @map("skill_id") @db.Uuid
+  skill          Skill?        @relation(fields: [skillId], references: [id], onDelete: SetNull)
+  cases          Case[]
+  rules          RoutingRule[]
+
+  @@unique([organizationId, name])
+  @@map("queues")
+}
+
+model RoutingRule {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  priority       Int // lower runs first
+  enabled        Boolean       @default(true)
+  conditions     Json // e.g. { "accountTier": "Enterprise" }
+  action         RoutingAction
+  queueId        String?       @map("queue_id") @db.Uuid
+  queue          Queue?        @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  targetId       String?       @map("target_id") @db.Uuid // skill or agent id, depending on action
+
+  @@index([organizationId, priority])
+  @@map("routing_rules")
+}
+
+model SlaPolicy {
+  organizationId       String       @map("organization_id") @db.Uuid
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  severity             Severity
+  firstResponseMinutes Int          @map("first_response_minutes")
+  resolutionMinutes    Int          @map("resolution_minutes")
+
+  @@id([organizationId, severity])
+  @@map("sla_policies")
+}
+
+// ---------- Notifications ----------
+
+// An alert for one agent: a case routed to them, or an SLA warning or breach.
+model Notification {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  agentId        String           @map("agent_id") @db.Uuid
+  agent          Agent            @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  type           NotificationType
+  caseId         String?          @map("case_id") @db.Uuid
+  case           Case?            @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  title          String
+  body           String?
+  readAt         DateTime?        @map("read_at")
+  createdAt      DateTime         @default(now()) @map("created_at")
+
+  @@index([agentId, readAt, createdAt])
+  @@map("notifications")
+}
+
+// ---------- Audit ----------
+
+// Append-only: application code only ever inserts here. Production installs can enforce this
+// by revoking UPDATE and DELETE on audit_logs from the app's database role.
+model AuditLog {
+  id             BigInt        @id @default(autoincrement())
+  organizationId String?       @map("organization_id") @db.Uuid // null = platform-level event
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  actorId        String?       @map("actor_id") @db.Uuid
+  actor          Agent?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action         String // e.g. "auth.login", "contact.view", "case.update"
+  entityType     String?       @map("entity_type")
+  entityId       String?       @map("entity_id")
+  metadata       Json          @default("{}")
+  ip             String?
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  @@index([organizationId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}

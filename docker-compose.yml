@@ -1,0 +1,101 @@
+# Casper Reverie Magician
+# One command runs everything: `docker compose up --build`
+#
+#   Agent console      http://localhost:3000
+#   Widget demo page   http://localhost:4000/widget/demo   (a stand-in customer website)
+#   Caught emails      http://localhost:8025               (Mailpit: customer sign-in links)
+#   API health         http://localhost:4000/health
+#
+# Defaults below are for local demo use only. For any real deployment, set JWT_SECRET,
+# POSTGRES_PASSWORD and SEED_DEMO_PASSWORD in your environment or a .env file, use a real SMTP
+# server, turn off WIDGET_DEMO, and put the console behind HTTPS with COOKIE_SECURE=true.
+
+name: casper-reverie-magician
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: crm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crm}
+      POSTGRES_DB: crm
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crm -d crm"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Shares live-chat events between API instances (Socket.IO adapter).
+  valkey:
+    image: valkey/valkey:8.1.4-alpine
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Catches outgoing email for development. Web UI on 8025.
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    ports:
+      - "8025:8025" # web UI and API
+      - "1025:1025" # SMTP, for running the API outside Docker
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://crm:${POSTGRES_PASSWORD:-crm}@db:5432/crm
+      JWT_SECRET: ${JWT_SECRET:-local-dev-only-secret-change-me}
+      API_PORT: "4000"
+      CORS_ORIGIN: http://localhost:3000
+      SEED_DEMO_PASSWORD: ${SEED_DEMO_PASSWORD:-demo-password-123}
+      VALKEY_URL: redis://valkey:6379
+      SMTP_URL: smtp://mailpit:1025
+      MAIL_FROM: Demo Support Co <support@demo.localhost>
+      WIDGET_DEMO: "true"
+      # AI assistant: set ANTHROPIC_API_KEY in your shell or a .env file to turn it on.
+      # Or set AI_PROVIDER=scripted to try the flow with a canned stand-in: no key, no cost.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_MODEL: ${AI_MODEL:-claude-opus-5-5}
+      AI_EFFORT: ${AI_EFFORT:-medium}
+    ports:
+      - "4000:4000"
+    depends_on:
+      db:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  console:
+    build:
+      context: .
+      dockerfile: apps/console/Dockerfile
+    environment:
+      # How the console server reaches the API (inside Docker)...
+      API_URL: http://api:4000
+      # ...and how agents' browsers reach it for live chat.
+      PUBLIC_API_URL: http://localhost:4000
+      COOKIE_SECURE: "false"
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:

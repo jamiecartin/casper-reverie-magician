@@ -1,0 +1,43 @@
+{
+  "name": "casper-reverie-magician",
+  "version": "0.4.0",
+  "private": true,
+  "description": "A customer support app: live chat with an AI assistant, numbered cases, and routing to the right person.",
+  "author": "Jamie Cartin",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev:api": "npm run dev -w @crm/api",
+    "dev:console": "npm run dev -w @crm/console",
+    "db:migrate": "npm run db:migrate -w @crm/api",
+    "db:seed": "npm run db:seed -w @crm/api",
+    "db:reset": "npm run db:reset -w @crm/api",
+    "smoke": "node scripts/smoke.mjs",
+    "licenses": "node scripts/check-licenses.mjs",
+    "test": "npm run test --workspaces --if-present",
+    "test:browser": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "pg": "8.23.1",
+    "socket.io-client": "4.8.4"
+  },
+  "overrides": {
+    "effect": "^3.22.1",
+    "mysql2": "^3.24.7"
+  },
+  "allowScripts": {
+    "argon2@0.45.3": true,
+    "prisma@7.10.1": true,
+    "@prisma/engines@7.10.1": true,
+    "esbuild@0.28.2": true
+  }
+}
